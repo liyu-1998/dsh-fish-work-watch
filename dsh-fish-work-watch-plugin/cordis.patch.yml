@@ -1,0 +1,3 @@
+- insert:
+    - id: fish-work-watch
+      name: '@local/fish-work-watch'

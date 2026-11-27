@@ -1,0 +1,10 @@
+{
+  "plugin": {
+    "title": "Fish World Work Watch",
+    "description": "When the fish is at a shift job, silently reminds her of new work tasks without posting to QQ."
+  },
+  "tools": {
+    "status": "View polling, pending queue, wake quota, and errors for fish-world work events in this session. No requests sent.",
+    "test": "Submit a read-only test wake so the fish can check current status with world_now. Counts toward today's wake quota."
+  }
+}
