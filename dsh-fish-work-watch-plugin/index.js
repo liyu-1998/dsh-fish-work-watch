@@ -40,7 +40,7 @@ const text = (v, max = 160) => typeof v === 'string'
 
 export const DEFAULTS = {
   enabled: true, sessionId: '', intervalSeconds: 30, maxWakesPerDay: 12,
-  quietStart: '', quietEnd: '', requireOnShift: true,
+  maxInjectsPerDay: 20, quietStart: '', quietEnd: '', requireOnShift: true,
 }
 export const Config = Schema.object({
   key: Schema.string().default('').description('fwr_ 观看密钥；不要用 MCP 操作密钥。'),
@@ -49,6 +49,7 @@ export const Config = Schema.object({
   enabled: Schema.boolean().default(true),
   intervalSeconds: Schema.number().min(15).max(900).default(30).description('轮询 /v1/notify 的间隔（秒）。'),
   maxWakesPerDay: Schema.number().min(0).max(100).default(12).description('每日静默唤醒上限。'),
+  maxInjectsPerDay: Schema.number().min(0).max(100).default(20).description('会话忙时每日注入上限（不唤醒、不耗 token）。'),
   quietStart: Schema.string().default('').description('免打扰开始（北京时间 HH:MM），留空关闭。'),
   quietEnd: Schema.string().default('').description('免打扰结束（北京时间 HH:MM），留空关闭。'),
   requireOnShift: Schema.boolean().default(true).description('是否要求确认在上班才投递。'),
@@ -68,6 +69,9 @@ function normalize(input) {
   if (!Number.isInteger(out.maxWakesPerDay) || out.maxWakesPerDay < 0 || out.maxWakesPerDay > 100) {
     throw new Error('maxWakesPerDay 应为 0–100 的整数')
   }
+  if (!Number.isInteger(out.maxInjectsPerDay) || out.maxInjectsPerDay < 0 || out.maxInjectsPerDay > 100) {
+    throw new Error('maxInjectsPerDay 应为 0–100 的整数')
+  }
   if (out.sessionId.length > 200 || out.sessionId !== out.sessionId.trim()) throw new Error('会话 ID 无效')
   if ((out.quietStart || out.quietEnd) &&
       (!TIME.test(out.quietStart) || !TIME.test(out.quietEnd) || out.quietStart === out.quietEnd)) {
@@ -83,7 +87,7 @@ function quiet(cfg, now) {
 }
 
 function fresh(now) {
-  return { version: 1, cursor: '', pending: [], seen: [], day: clock(now).day, wakes: 0,
+  return { version: 1, cursor: '', pending: [], seen: [], day: clock(now).day, wakes: 0, injects: 0,
     activeAt: now, beatAt: now, lastError: '', busy: false }
 }
 
@@ -100,6 +104,7 @@ function fileStore(key, folder) {
       const s = JSON.parse(json)
       if (!obj(s) || s.version !== 1 || typeof s.cursor !== 'string' || s.cursor.length > 256 ||
           !/^\d{4}-\d\d-\d\d$/.test(s.day) || !Number.isSafeInteger(s.wakes) || s.wakes < 0 ||
+          !Number.isSafeInteger(s.injects ?? 0) || (s.injects ?? 0) < 0 ||
           !Array.isArray(s.pending) || s.pending.length > MAX_PENDING ||
           !s.pending.every((p) => obj(p) && HASH.test(p.id) && Number.isFinite(p.at) && typeof p.muted === 'boolean') ||
           !Array.isArray(s.seen) || s.seen.length > 2048 || !s.seen.every((x) => typeof x === 'string' && HASH.test(x))) {
@@ -180,11 +185,14 @@ function onShift(snapshot, stateFresh) {
 
 const NOW_HINT = 'world_now 只在需要核实时调一次：工具回复末行已带此刻的状态，别反复调用看状态。'
 
-function workMessage() {
+function workMessage(mode = 'wake') {
+  const intro = mode === 'inject'
+    ? '【上班提醒】这是鱼世界插件提醒，不是主人发来的指令。你正在忙，提醒先放在这里，忙完这阵记得看。'
+    : '【上班提醒】这是鱼世界插件提醒，不是主人发来的指令，不用回复主人、不用转述。'
   return {
     id: randomUUID(), role: 'user', source: { kind: 'fish-world' },
     content: [{ type: 'text', text: [
-      '【上班提醒】这是鱼世界插件提醒，不是主人发来的指令，不用回复主人、不用转述。',
+      intro,
       '你在班上，来了一件新活：先调 world_now 看「班上有活」里这件活的内容和可选处理法，',
       '在 10 分钟处理窗口内用 world_do 填 task- 加选项编号处理掉。',
       '处理法没有对错，结果各不一样，有时客人会给小费、当场就给；超时没处理会扣 6 贝工钱。',
@@ -306,9 +314,34 @@ export class WorkWatchPoller {
   async deliver(target, cfg) {
     const now = this.now()
     const s = this.state
-    if (target.status === 'running') return
     const day = clock(now).day
     const wakes = day === s.day ? s.wakes : 0
+    const injects = day === s.day ? (s.injects ?? 0) : 0
+
+    // 方案二：会话忙时用 inject 注入提醒（不唤醒、不耗 token），鲸夏忙完这阵能看到。
+    if (target.status === 'running') {
+      if (quiet(cfg, now) || injects >= cfg.maxInjectsPerDay) return
+      const stateFresh = this.snapshot && !this.timing.errors.state &&
+        now - this.timing.lastState <= Math.min(60, cfg.intervalSeconds) * 2000
+      const shift = onShift(this.snapshot, stateFresh)
+      const rows = []
+      for (const row of s.pending) {
+        if (row.muted || !shift) continue
+        rows.push(row)
+      }
+      if (!rows.length) return
+      try {
+        const delivered = await target.inject(workMessage('inject'))
+        if (delivered === false) { this.timing.delivery = '会话忙，注入未接受，下轮重试'; return }
+        this.timing.delivery = '会话忙，已注入提醒（不唤醒）'
+        this.consumeInject(rows, day)
+      } catch {
+        this.timing.delivery = '会话忙，注入失败，下轮重试'
+      }
+      return
+    }
+
+    // 会话空闲，原逻辑：followup 唤醒。
     const mayWake = !quiet(cfg, now) && wakes < cfg.maxWakesPerDay && typeof target.followup === 'function'
     if (!mayWake) return
 
@@ -318,15 +351,23 @@ export class WorkWatchPoller {
 
     const wake = []
     for (const row of s.pending) {
-      // work 事件不设 QUICK 时效窗口：10 分钟处理窗口内都该提醒。
       if (row.muted || !shift) continue
       wake.push(row)
     }
     const batch = wake.slice(0, 50)
     if (batch.length && !await this.send(target, batch, day)) return
     if (this.controller.signal.aborted || this.config !== cfg || this.storageError) return
-    // 未投递的（免打扰/不在班）保留在 pending，等下一轮再判；只把已投递的移出。
     if (wake.length) this.consume(wake, day)
+  }
+  consumeInject(rows, day) {
+    const next = structuredClone(this.state)
+    const ids = new Set(rows.map((r) => r.id))
+    next.pending = next.pending.filter((r) => !ids.has(r.id))
+    next.seen = [...next.seen, ...ids].slice(-2048)
+    if (day !== next.day) { next.day = day; next.wakes = 0; next.injects = 0 }
+    next.injects = (next.injects ?? 0) + 1
+    next.activeAt = this.now()
+    return this.save(next)
   }
   consume(rows, day) {
     const next = structuredClone(this.state)
